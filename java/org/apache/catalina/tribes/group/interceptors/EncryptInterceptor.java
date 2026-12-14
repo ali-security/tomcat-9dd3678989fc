@@ -21,6 +21,10 @@ import java.security.NoSuchAlgorithmException;
 import java.security.NoSuchProviderException;
 import java.security.SecureRandom;
 import java.security.spec.AlgorithmParameterSpec;
+import java.util.ArrayDeque;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.TreeMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 
 import javax.crypto.Cipher;
@@ -34,6 +38,7 @@ import org.apache.catalina.tribes.ChannelException;
 import org.apache.catalina.tribes.ChannelInterceptor;
 import org.apache.catalina.tribes.ChannelMessage;
 import org.apache.catalina.tribes.Member;
+import org.apache.catalina.tribes.UniqueId;
 import org.apache.catalina.tribes.group.ChannelInterceptorBase;
 import org.apache.catalina.tribes.group.InterceptorPayload;
 import org.apache.catalina.tribes.io.XByteBuffer;
@@ -64,6 +69,9 @@ public class EncryptInterceptor extends ChannelInterceptorBase implements Encryp
     private String encryptionAlgorithm = DEFAULT_ENCRYPTION_ALGORITHM;
     private byte[] encryptionKeyBytes;
     private String encryptionKeyString;
+    // Milliseconds
+    private long replayWindowTime = 10_000;
+    private int replayWindowMessageCount = 8192;
 
 
     private BaseEncryptionManager encryptionManager;
@@ -79,7 +87,7 @@ public class EncryptInterceptor extends ChannelInterceptorBase implements Encryp
             try {
                 encryptionManager = createEncryptionManager(getEncryptionAlgorithm(),
                         getEncryptionKeyInternal(),
-                        getProviderName());
+                        getProviderName(), getReplayWindowTime(), getReplayWindowMessageCount());
             } catch (GeneralSecurityException gse) {
                 throw new ChannelException(sm.getString("encryptInterceptor.init.failed"), gse);
             }
@@ -113,9 +121,18 @@ public class EncryptInterceptor extends ChannelInterceptorBase implements Encryp
             throws ChannelException {
         try {
             byte[] data = msg.getMessage().getBytes();
+            // Need trusted time stamp on receiving side, so add time stamp to encrypted data.
+            long timestamp = msg.getTimestamp();
+            if (timestamp <= 0) {
+                timestamp = System.currentTimeMillis();
+                msg.setTimestamp(timestamp);
+            }
+            byte[] message = new byte[data.length + 8];
+            XByteBuffer.toBytes(timestamp, message, 0);
+            System.arraycopy(data, 0, message, 8, data.length);
 
             // See #encrypt(byte[]) for an explanation of the return value
-            byte[][] bytes = encryptionManager.encrypt(data);
+            byte[][] bytes = encryptionManager.encrypt(message);
 
             XByteBuffer xbb = msg.getMessage();
 
@@ -136,14 +153,27 @@ public class EncryptInterceptor extends ChannelInterceptorBase implements Encryp
     public void messageReceived(ChannelMessage msg) {
         try {
             byte[] data = msg.getMessage().getBytes();
+            byte[] encryptedData = data;
 
             data = encryptionManager.decrypt(data);
+            if (data.length < 8) {
+                throw new GeneralSecurityException(sm.getString("encryptInterceptor.decrypt.error.short-message"));
+            }
+            // Time stamp is trusted since it was encrypted.
+            long trustedTimestamp = XByteBuffer.toLong(data, 0);
+            if (!encryptionManager.checkIncomingMessage(encryptedData, trustedTimestamp)) {
+                log.error(sm.getString("encryptInterceptor.decrypt.replay"));
+                return;
+            }
 
             XByteBuffer xbb = msg.getMessage();
 
-            // Completely replace the message with the decrypted one
+            /*
+             * Completely replace the message with the decrypted one. No need to replace time stamp. At this point it
+             * will be the same as the trusted time stamp.
+             */
             xbb.clear();
-            xbb.append(data, 0, data.length);
+            xbb.append(data, 8, data.length - 8);
 
             super.messageReceived(msg);
         } catch (GeneralSecurityException gse) {
@@ -275,6 +305,58 @@ public class EncryptInterceptor extends ChannelInterceptorBase implements Encryp
         return providerName;
     }
 
+    /**
+     * Returns the time-based replay window in milliseconds.
+     *
+     * @return The replay window time
+     */
+    @Override
+    public long getReplayWindowTime() {
+        return replayWindowTime;
+    }
+
+    /**
+     * Sets the time-based replay window in milliseconds.
+     *
+     * @param replayWindowTime The replay window time
+     */
+    @Override
+    public void setReplayWindowTime(long replayWindowTime) {
+        if (replayWindowTime < 1) {
+            throw new IllegalArgumentException(sm.getString("encryptInterceptor.replayWindowTime.tooSmall"));
+        }
+        this.replayWindowTime = replayWindowTime;
+        if (encryptionManager != null) {
+            encryptionManager.setReplayWindowTime(replayWindowTime);
+        }
+    }
+
+    /**
+     * Returns the maximum number of replay entries to retain.
+     *
+     * @return The replay window message count
+     */
+    @Override
+    public int getReplayWindowMessageCount() {
+        return replayWindowMessageCount;
+    }
+
+    /**
+     * Sets the maximum number of replay entries to retain.
+     *
+     * @param replayWindowMessageCount The replay window message count
+     */
+    @Override
+    public void setReplayWindowMessageCount(int replayWindowMessageCount) {
+        if (replayWindowMessageCount < 1) {
+            throw new IllegalArgumentException(sm.getString("encryptInterceptor.replayWindowMessageCount.tooSmall"));
+        }
+        this.replayWindowMessageCount = replayWindowMessageCount;
+        if (encryptionManager != null) {
+            encryptionManager.setReplayWindowMessageCount(replayWindowMessageCount);
+        }
+    }
+
     // Copied from org.apache.tomcat.util.buf.HexUtils
 
     private static final int[] DEC = {
@@ -320,7 +402,7 @@ public class EncryptInterceptor extends ChannelInterceptorBase implements Encryp
     }
 
     private static BaseEncryptionManager createEncryptionManager(String algorithm,
-            byte[] encryptionKey, String providerName)
+            byte[] encryptionKey, String providerName, long replayWindowTime, int replayWindowMessageCount)
         throws NoSuchAlgorithmException, NoSuchPaddingException, NoSuchProviderException {
         if(null == encryptionKey) {
             throw new IllegalStateException(sm.getString("encryptInterceptor.key.required"));
@@ -348,13 +430,14 @@ public class EncryptInterceptor extends ChannelInterceptorBase implements Encryp
         }
 
         if("GCM".equalsIgnoreCase(algorithmMode)) {
-            return new GCMEncryptionManager(algorithm, new SecretKeySpec(encryptionKey, algorithmName), providerName);
+            return new GCMEncryptionManager(algorithm, new SecretKeySpec(encryptionKey, algorithmName), providerName,
+                    replayWindowTime, replayWindowMessageCount);
         } else if("CBC".equalsIgnoreCase(algorithmMode)
                 || "OFB".equalsIgnoreCase(algorithmMode)
                 || "CFB".equalsIgnoreCase(algorithmMode)) {
             return new BaseEncryptionManager(algorithm,
                     new SecretKeySpec(encryptionKey, algorithmName),
-                    providerName);
+                    providerName, replayWindowTime, replayWindowMessageCount);
         } else {
             throw new IllegalArgumentException(sm.getString("encryptInterceptor.algorithm.unsupported-mode", algorithmMode));
         }
@@ -393,12 +476,22 @@ public class EncryptInterceptor extends ChannelInterceptorBase implements Encryp
          * single instance will likely be a bottleneck.
          */
         private final ConcurrentLinkedQueue<SecureRandom> randomPool;
+        private final TreeMap<Long,ArrayDeque<UniqueId>> receivedTimestampNonces = new TreeMap<>();
+        private final Map<UniqueId,Long> receivedNonceTimestamps = new HashMap<>();
+        private long replayWindowTime;
+        private volatile int replayWindowMessageCount;
+        private long lastRemovedTimestamp;
+        private int receivedNonceCount = 0;
 
-        BaseEncryptionManager(String algorithm, SecretKeySpec secretKey, String providerName)
+        BaseEncryptionManager(String algorithm, SecretKeySpec secretKey, String providerName, long replayWindowTime,
+                int replayWindowMessageCount)
             throws NoSuchAlgorithmException, NoSuchPaddingException, NoSuchProviderException {
             this.algorithm = algorithm;
             this.providerName = providerName;
             this.secretKey = secretKey;
+            this.replayWindowTime = replayWindowTime;
+            this.lastRemovedTimestamp = System.currentTimeMillis() - replayWindowTime;
+            this.replayWindowMessageCount = replayWindowMessageCount;
 
             cipherPool = new ConcurrentLinkedQueue<>();
             Cipher cipher = createCipher();
@@ -411,6 +504,62 @@ public class EncryptInterceptor extends ChannelInterceptorBase implements Encryp
             // Individual Cipher and SecureRandom objects need no explicit teardown
             cipherPool.clear();
             randomPool.clear();
+            synchronized (this) {
+                receivedTimestampNonces.clear();
+                receivedNonceTimestamps.clear();
+                lastRemovedTimestamp = Long.MIN_VALUE;
+                receivedNonceCount = 0;
+            }
+        }
+
+        public synchronized void setReplayWindowTime(long replayWindowTime) {
+            this.replayWindowTime = replayWindowTime;
+            // Only move the lastRemovedTimestamp forwards. Moving it backwards could open a window for replay attacks.
+            if (lastRemovedTimestamp < System.currentTimeMillis() - replayWindowTime) {
+                lastRemovedTimestamp = System.currentTimeMillis() - replayWindowTime;
+            }
+        }
+
+        public void setReplayWindowMessageCount(int replayWindowMessageCount) {
+            this.replayWindowMessageCount = replayWindowMessageCount;
+            synchronized (this) {
+                while (receivedNonceCount > replayWindowMessageCount) {
+                    removeEldestEntry();
+                }
+            }
+        }
+
+        public synchronized boolean checkIncomingMessage(byte[] bytes, long messageTimestamp) {
+            if (messageTimestamp < (System.currentTimeMillis() - replayWindowTime)) {
+                return false;
+            }
+            // Shouldn't happen but provide some mitigation against excessive clock skew.
+            if (messageTimestamp > (System.currentTimeMillis() + replayWindowTime)) {
+                return false;
+            }
+            if (messageTimestamp <= lastRemovedTimestamp) {
+                return false;
+            }
+
+            UniqueId nonce = new UniqueId(bytes, 0, getIVSize());
+            if (receivedNonceTimestamps.containsKey(nonce)) {
+                return false;
+            }
+
+            Long key = Long.valueOf(messageTimestamp);
+            ArrayDeque<UniqueId> nonces = receivedTimestampNonces.get(key);
+            if (nonces == null) {
+                nonces = new ArrayDeque<>();
+                receivedTimestampNonces.put(key, nonces);
+            }
+            nonces.addLast(nonce);
+            receivedNonceTimestamps.put(nonce, key);
+            receivedNonceCount++;
+            while (receivedNonceCount > replayWindowMessageCount) {
+                removeEldestEntry();
+            }
+
+            return true;
         }
 
         private String getAlgorithm() {
@@ -568,6 +717,28 @@ public class EncryptInterceptor extends ChannelInterceptorBase implements Encryp
         protected AlgorithmParameterSpec generateIV(byte[] ivBytes, int offset, int length) {
             return new IvParameterSpec(ivBytes, offset, length);
         }
+
+        private void removeEldestEntry() {
+            Map.Entry<Long,ArrayDeque<UniqueId>> entry = receivedTimestampNonces.firstEntry();
+            if (entry != null) {
+                ArrayDeque<UniqueId> nonces = entry.getValue();
+                UniqueId nonce = nonces.pollFirst();
+                if (nonce != null) {
+                    receivedNonceTimestamps.remove(nonce);
+                    updateLastRemovedTimestamp(entry.getKey().longValue());
+                    receivedNonceCount--;
+                }
+                if (nonces.isEmpty()) {
+                    receivedTimestampNonces.pollFirstEntry();
+                }
+            }
+        }
+
+        private void updateLastRemovedTimestamp(long removedTimestamp) {
+            if (removedTimestamp > lastRemovedTimestamp) {
+                lastRemovedTimestamp = removedTimestamp;
+            }
+        }
     }
 
     /**
@@ -591,9 +762,10 @@ public class EncryptInterceptor extends ChannelInterceptorBase implements Encryp
      */
     private static class GCMEncryptionManager extends BaseEncryptionManager
     {
-        GCMEncryptionManager(String algorithm, SecretKeySpec secretKey, String providerName)
+        GCMEncryptionManager(String algorithm, SecretKeySpec secretKey, String providerName, long replayWindowTime,
+                int replayWindowMessageCount)
                 throws NoSuchAlgorithmException, NoSuchPaddingException, NoSuchProviderException {
-            super(algorithm, secretKey, providerName);
+            super(algorithm, secretKey, providerName, replayWindowTime, replayWindowMessageCount);
         }
 
         @Override
